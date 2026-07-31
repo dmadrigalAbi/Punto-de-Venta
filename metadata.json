@@ -1,0 +1,6 @@
+{
+  "name": "Industrias Vermar POS",
+  "description": "Sistema de Punto de Venta y Control de Inventarios para Industrias Vermar",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
