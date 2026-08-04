@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Header } from './components/Header';
 import { TkinterPosView } from './components/TkinterPosView';
 import { DashboardView } from './components/DashboardView';
+import { MiddlewareSapView } from './components/MiddlewareSapView';
 import { PythonCodeViewer } from './components/PythonCodeViewer';
 import { DatabaseManagerView } from './components/DatabaseManagerView';
 import { ConsolePanel } from './components/ConsolePanel';
@@ -20,7 +21,7 @@ import {
 } from './data/sucursales';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'demo' | 'dashboard' | 'code' | 'db' | 'console'>('demo');
+  const [activeTab, setActiveTab] = useState<'demo' | 'dashboard' | 'middleware' | 'code' | 'db' | 'console'>('demo');
   const [isDarkMode, setIsDarkMode] = useState<boolean>(false);
   const [productos, setProductos] = useState<Producto[]>(INITIAL_PRODUCTS);
 
@@ -179,6 +180,10 @@ export default function App() {
             productos={productos}
             onAddLog={handleAddLog}
           />
+        )}
+
+        {activeTab === 'middleware' && (
+          <MiddlewareSapView onAddLog={handleAddLog} />
         )}
 
         {activeTab === 'code' && <PythonCodeViewer />}

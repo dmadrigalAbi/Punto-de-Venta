@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import jsPDF from 'jspdf';
 import { Producto, CartItem } from '../types';
+import { IVentaPOS } from '../interfaces/venta.interface';
+import { guardarVentaOffline } from '../services/sqliteDb.service';
 import { SucursalVermar, UsuarioOperador } from '../data/sucursales';
 import {
   Search,
@@ -53,7 +55,11 @@ import {
   Clock,
   Maximize2,
   Minimize2,
-  FileDown
+  FileDown,
+  PanelLeftClose,
+  PanelLeftOpen,
+  ChevronLeft,
+  ChevronRight
 } from 'lucide-react';
 
 export interface VentaRecord {
@@ -120,6 +126,7 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
 }) => {
   // Main Navigation State (Menú Principal)
   const [activeModule, setActiveModule] = useState<'ventas' | 'inventario' | 'reportes' | 'sincronizacion'>('ventas');
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
 
   // Top Menu Dropdown States
   const [activeMenu, setActiveMenu] = useState<string | null>(null);
@@ -147,6 +154,10 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
   const [amountPaidInput, setAmountPaidInput] = useState<string>('');
   const [billpocketAuthCode, setBillpocketAuthCode] = useState<string>('');
   const [billpocketStatus, setBillpocketStatus] = useState<'pending' | 'approved'>('pending');
+
+  // Payment processing & Toast notification states (Fase 3: SAP B1 Middleware integration)
+  const [isProcessingPayment, setIsProcessingPayment] = useState<boolean>(false);
+  const [paymentSuccessToast, setPaymentSuccessToast] = useState<string | null>(null);
 
   // Shortcuts Help Modal & Search Input Ref
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState<boolean>(false);
@@ -1131,8 +1142,10 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
     onAddLog('info', `💳 [BILLPOCKET QR LECTURA]: ¡Código QR de Billpocket leído por la terminal! Transacción Aprobada. Autorización: ${authCode}`);
   };
 
-  const handleConfirmPaymentAndSale = () => {
-    if (cart.length === 0) return;
+  const handleConfirmPaymentAndSale = async () => {
+    if (cart.length === 0 || isProcessingPayment) return;
+
+    setIsProcessingPayment(true);
 
     const totalVenta = calculateTotal();
     const totalPiezas = calculateTotalPiezas();
@@ -1147,58 +1160,171 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
     }
     const cambioCalc = selectedPaymentMethod === 'Efectivo' ? Math.max(0, montoRecibidoNum - totalVenta) : 0;
 
-    // Deduct stock from state (Simulating SQLite UPDATE)
-    if (setProductos) {
-      setProductos((prev) =>
-        prev.map((p) => {
-          const cartMatch = cart.find((c) => c.producto.codigo === p.codigo);
-          if (cartMatch) {
-            const updatedStock = Math.max(0, p.stock - cartMatch.cantidad);
-            onAddLog('sql', `UPDATE productos SET stock = ${updatedStock} WHERE codigo = '${p.codigo}';`);
-            if (updatedStock <= p.stock_minimo) {
-              const deficit = p.stock_minimo - updatedStock;
-              onAddLog(
-                'error',
-                `🚨 [NOTIFICACIÓN DE PUNTO DE REORDEN]: La venta ${newFolio} redujo el inventario de "${p.nombre}" (${p.codigo}) a ${updatedStock} pzas (Punto de reorden: ${p.stock_minimo} pzas). Déficit: ${deficit} pzas. ¡Generar orden de compra!`
-              );
-            }
-            return { ...p, stock: updatedStock };
-          }
-          return p;
-        })
-      );
-    }
+    // 1. Generación de UUID único para la transacción
+    const transactionId =
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : 'tx-' + Math.random().toString(36).substring(2, 11) + '-' + Date.now();
 
-    const newRecord: VentaRecord = {
-      id: Math.random().toString(36).substring(2, 9),
-      folio: newFolio,
-      fecha: fechaStr,
-      hora: horaStr,
-      items: [...cart],
-      total: totalVenta,
-      piezas: totalPiezas,
-      formaPago: selectedPaymentMethod,
-      montoRecibido: montoRecibidoNum,
-      cambio: cambioCalc,
-      isOffline: !isOnline,
-      syncedOnline: isOnline,
-      syncedAt: isOnline ? horaStr : undefined
+    // 2. Mapeo del Carrito al Contrato SAP (arreglo de 'Lines')
+    const warehouseCode = activeSucursal?.codigo || activeSucursal?.id || 'VER-GDL-01';
+    const bplIdNum = parseInt((warehouseCode.match(/\d+/) || ['10'])[0], 10) || 10;
+    const todayIso = now.toISOString().split('T')[0];
+
+    const linesSap = cart.map((item) => ({
+      ItemCode: item.producto.codigo,
+      Quantity: item.cantidad,
+      Price: item.producto.precio,
+      TaxCode: (item.producto as any).taxCode || 'IVA_16',
+      WarehouseCode: warehouseCode
+    }));
+
+    const sapPayload: IVentaPOS = {
+      transactionId,
+      CardCode: 'C-MOSTRADOR',
+      BPL_IDAssignedToInvoice: bplIdNum,
+      DocDate: todayIso,
+      Lines: linesSap,
+      Payments: [
+        {
+          PaymentMethod: selectedPaymentMethod,
+          Amount: totalVenta
+        }
+      ]
     };
 
-    setSalesHistory((prev) => [newRecord, ...prev]);
-    setSelectedTicketDetail(newRecord);
+    // Helper para deducir stock de forma local en React state (simulando actualización de inventario)
+    const deductLocalStock = () => {
+      if (setProductos) {
+        setProductos((prev) =>
+          prev.map((p) => {
+            const cartMatch = cart.find((c) => c.producto.codigo === p.codigo);
+            if (cartMatch) {
+              const updatedStock = Math.max(0, p.stock - cartMatch.cantidad);
+              onAddLog('sql', `UPDATE productos SET stock = ${updatedStock} WHERE codigo = '${p.codigo}';`);
+              if (updatedStock <= p.stock_minimo) {
+                const deficit = p.stock_minimo - updatedStock;
+                onAddLog(
+                  'error',
+                  `🚨 [NOTIFICACIÓN DE PUNTO DE REORDEN]: La venta ${newFolio} redujo el inventario de "${p.nombre}" (${p.codigo}) a ${updatedStock} pzas (Punto de reorden: ${p.stock_minimo} pzas). Déficit: ${deficit} pzas. ¡Generar orden de compra!`
+                );
+              }
+              return { ...p, stock: updatedStock };
+            }
+            return p;
+          })
+        );
+      }
+    };
 
-    if (isOnline) {
-      onAddLog('sql', `POST /api/v1/ventas { folio: '${newFolio}', total: ${totalVenta}, forma_pago: '${selectedPaymentMethod}' } -> 200 OK (Cloud Sync)`);
-      onAddLog('info', `🌐 [VENTA ONLINE COMPLETA]: Nota ${newFolio} por $${totalVenta.toFixed(2)} MXN (${totalPiezas} piezas) - Pago con ${selectedPaymentMethod} sincronizado en la Nube.`);
-    } else {
-      onAddLog('sql', `INSERT INTO ventas (folio, fecha, total, piezas, forma_pago) VALUES ('${newFolio}', '${fechaStr}', ${totalVenta}, ${totalPiezas}, '${selectedPaymentMethod}');`);
-      onAddLog('info', `🎉 [VENTA LOCAL COMPLETA]: Nota ${newFolio} por $${totalVenta.toFixed(2)} MXN (${totalPiezas} piezas) - Pago con ${selectedPaymentMethod} guardado en SQLite local.`);
+    // 3. Envío HTTP Asíncrono hacia POST /api/ventas (o http://localhost:3000/api/ventas)
+    const endpoint =
+      window.location.origin.includes('localhost') || window.location.origin.includes('127.0.0.1')
+        ? 'http://localhost:3000/api/ventas'
+        : '/api/ventas';
+
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': 'vermar-pos-secret-key-2026'
+        },
+        body: JSON.stringify(sapPayload)
+      });
+
+      if (response.status === 202 || response.ok) {
+        await response.json().catch(() => ({}));
+
+        deductLocalStock();
+
+        const newRecord: VentaRecord = {
+          id: Math.random().toString(36).substring(2, 9),
+          folio: newFolio,
+          fecha: fechaStr,
+          hora: horaStr,
+          items: [...cart],
+          total: totalVenta,
+          piezas: totalPiezas,
+          formaPago: selectedPaymentMethod,
+          montoRecibido: montoRecibidoNum,
+          cambio: cambioCalc,
+          isOffline: false,
+          syncedOnline: true,
+          syncedAt: horaStr
+        };
+
+        setSalesHistory((prev) => [newRecord, ...prev]);
+
+        onAddLog(
+          'sql',
+          `POST /api/ventas { folio: '${newFolio}', total: ${totalVenta}, transactionId: '${transactionId}' } -> ${response.status} Accepted (Encolada en Middleware SAP)`
+        );
+        onAddLog(
+          'success',
+          `🌐 [202 ACCEPTED - COLA ASÍNCRONA]: Venta procesada de forma segura. Ticket en cola para SAP B1 Service Layer (TxID: ${transactionId}). Cajero liberado.`
+        );
+
+        // Notificación visual elegante de Tailwind y limpieza total del carrito para el siguiente cliente
+        setPaymentSuccessToast(
+          `Venta procesada de forma segura (Folio ${newFolio} • TxID: ${transactionId.slice(0, 8)}...)`
+        );
+        setTimeout(() => {
+          setPaymentSuccessToast((current) =>
+            current?.includes(newFolio) ? null : current
+          );
+        }, 6000);
+
+        setCart([]);
+        setSelectedProduct(null);
+        setPaymentModalOpen(false);
+        setIsProcessingPayment(false);
+        return;
+      } else {
+        throw new Error(`Respuesta del servidor HTTP status ${response.status}`);
+      }
+    } catch (error) {
+      // 4. Capturar errores de red de forma silenciosa -> Respaldo en tabla SQLite 'ventas_offline'
+      console.warn('[Offline Fallback SQLite] Servidor o red no disponible. Aplicando respaldo local SQLite:', error);
+
+      deductLocalStock();
+
+      // Inserción en tabla 'ventas_offline' con estatus 'pendiente'
+      guardarVentaOffline(sapPayload);
+
+      const newRecord: VentaRecord = {
+        id: Math.random().toString(36).substring(2, 9),
+        folio: newFolio,
+        fecha: fechaStr,
+        hora: horaStr,
+        items: [...cart],
+        total: totalVenta,
+        piezas: totalPiezas,
+        formaPago: selectedPaymentMethod,
+        montoRecibido: montoRecibidoNum,
+        cambio: cambioCalc,
+        isOffline: true,
+        syncedOnline: false,
+        syncedAt: undefined
+      };
+
+      setSalesHistory((prev) => [newRecord, ...prev]);
+      setSelectedTicketDetail(newRecord);
+
+      onAddLog(
+        'sql',
+        `INSERT INTO ventas (folio, fecha, total, piezas, forma_pago, transactionId) VALUES ('${newFolio}', '${fechaStr}', ${totalVenta}, ${totalPiezas}, '${selectedPaymentMethod}', '${transactionId}');`
+      );
+      onAddLog(
+        'info',
+        `🎉 [VENTA LOCAL COMPLETA (RESPALDO SQLITE)]: Nota ${newFolio} por $${totalVenta.toFixed(2)} MXN (${totalPiezas} piezas) - Guardado en SQLite local offline sin interrumpir al cajero.`
+      );
+
+      setCart([]);
+      setSelectedProduct(null);
+      setPaymentModalOpen(false);
+      setIsProcessingPayment(false);
     }
-
-    setCart([]);
-    setSelectedProduct(null);
-    setPaymentModalOpen(false);
   };
 
   // ---------------------------------------------------------------------------
@@ -1614,36 +1740,6 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
                 <span className="bg-blue-500/20 text-blue-300 font-medium text-[10px] px-2 py-0.5 rounded-full border border-blue-400/30">
                   v2.4
                 </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShortcutsModalOpen(true);
-                    onAddLog('info', '⌨️ [MENÚ PRINCIPAL]: Abriendo guía interactiva de atajos de teclado.');
-                  }}
-                  className="bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-400/30 font-mono text-[10px] px-2.5 py-0.5 rounded-full font-bold transition-all flex items-center space-x-1 cursor-pointer"
-                  title="Ver todos los atajos de teclado globales [Ctrl+K / F1]"
-                >
-                  <Keyboard className="w-3 h-3 text-amber-400" />
-                  <span>Atajos (Ctrl+K)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleOpenCorteModal}
-                  className="bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-400/30 font-sans text-[11px] px-3 py-0.5 rounded-full font-bold transition-all flex items-center space-x-1.5 cursor-pointer shadow-xs active:scale-95"
-                  title="Realizar Arqueo y Corte de Caja en Turno"
-                >
-                  <Banknote className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Corte de Caja</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenSucursalModal}
-                  className="bg-blue-600/30 hover:bg-blue-600/50 text-blue-200 border border-blue-400/40 font-sans text-[11px] px-3 py-0.5 rounded-full font-bold transition-all flex items-center space-x-1.5 cursor-pointer shadow-xs active:scale-95"
-                  title="Cambiar Sucursal o Firmar Operador (Validación BD Local + Nube)"
-                >
-                  <Building2 className="w-3.5 h-3.5 text-blue-400" />
-                  <span>Sucursal: {activeSucursal?.nombreCorto || 'Matriz CDMX'} ({activeSucursal?.codigo || 'CDMX-01'})</span>
-                </button>
               </h2>
             </div>
           </div>
@@ -1659,100 +1755,299 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
           </div>
         </div>
 
-        {/* DEDICATED MODULE NAVIGATION PANEL (FULL-WIDTH NOTEBOOK TAB STRIP) */}
-        <div className="bg-slate-950/90 px-4 py-2 border-b border-slate-800 shadow-inner">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 w-full">
-            <button
-              type="button"
-              onClick={() => {
-                setActiveModule('ventas');
-                onAddLog('info', '📂 [MENÚ PRINCIPAL]: Cambio a Módulo de Ventas y Mostrador.');
-              }}
-              className={`p-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-between border cursor-pointer ${
-                activeModule === 'ventas'
-                  ? 'bg-blue-600 border-blue-500 text-white shadow-md ring-2 ring-blue-500/30'
-                  : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:text-white hover:bg-slate-800/80'
-              }`}
-            >
-              <span className="flex items-center space-x-2 truncate">
-                <ShoppingCart className="w-4 h-4 text-blue-300 shrink-0" />
-                <span className="truncate">1. Ventas & Mostrador</span>
-              </span>
-              {cart.length > 0 && (
-                <span className="bg-emerald-400 text-slate-950 font-mono text-[10px] px-2 py-0.5 rounded-full font-black ml-1 shrink-0">
-                  {calculateTotalPiezas()} pzas
-                </span>
-              )}
-            </button>
+        {/* SIDEBAR + MAIN CONTENT LAYOUT */}
+        <div className="flex flex-col md:flex-row flex-1 overflow-hidden">
+          
+          {/* PANEL A LA IZQUIERDA: MENÚS Y OPCIONES (LEFT SIDEBAR COLAPSABLE) */}
+          <aside
+            className={`bg-slate-950 border-r border-slate-800 text-slate-300 flex flex-col justify-between shrink-0 overflow-y-auto transition-all duration-300 ${
+              isSidebarCollapsed
+                ? 'w-full md:w-16 p-2.5 items-center'
+                : 'w-full md:w-64 p-4'
+            }`}
+          >
+            <div className={`space-y-5 ${isSidebarCollapsed ? 'w-full flex flex-col items-center' : 'w-full'}`}>
+              {/* CABECERA DEL MENÚ LATERAL CON BOTÓN DE COLAPSAR/EXPANDIR */}
+              <div className={`flex items-center pb-2.5 border-b border-slate-800/80 w-full ${isSidebarCollapsed ? 'justify-center' : 'justify-between'}`}>
+                {!isSidebarCollapsed && (
+                  <span className="text-[11px] font-black uppercase tracking-wider text-slate-400 px-1">
+                    Menú Principal
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsSidebarCollapsed(!isSidebarCollapsed);
+                    onAddLog(
+                      'info',
+                      !isSidebarCollapsed
+                        ? '⬅️ [MENÚ PRINCIPAL]: Panel lateral colapsado para maximizar área de trabajo.'
+                        : '➡️ [MENÚ PRINCIPAL]: Panel lateral expandido con descripciones completas.'
+                    );
+                  }}
+                  className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-800 transition-all cursor-pointer shadow-xs active:scale-95"
+                  title={isSidebarCollapsed ? 'Expandir panel lateral [Alt+M]' : 'Colapsar panel lateral para más espacio'}
+                >
+                  {isSidebarCollapsed ? (
+                    <PanelLeftOpen className="w-4 h-4 text-blue-400" />
+                  ) : (
+                    <PanelLeftClose className="w-4 h-4 text-slate-400 hover:text-white" />
+                  )}
+                </button>
+              </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setActiveModule('inventario');
-                onAddLog('info', '📂 [MENÚ PRINCIPAL]: Cambio a Módulo de Control de Inventario.');
-              }}
-              className={`p-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-between border cursor-pointer ${
-                activeModule === 'inventario'
-                  ? 'bg-indigo-600 border-indigo-500 text-white shadow-md ring-2 ring-indigo-500/30'
-                  : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:text-white hover:bg-slate-800/80'
-              }`}
-            >
-              <span className="flex items-center space-x-2 truncate">
-                <Package className="w-4 h-4 text-indigo-300 shrink-0" />
-                <span className="truncate">2. Catálogo e Inventario</span>
-              </span>
-              {productosStockBajoCount > 0 && (
-                <span className="bg-red-500 text-white font-mono text-[10px] px-2 py-0.5 rounded-full font-black ml-1 shrink-0">
-                  {productosStockBajoCount}!
-                </span>
-              )}
-            </button>
+              {/* Sección 1: Módulos del Sistema */}
+              <div className="w-full">
+                {!isSidebarCollapsed && (
+                  <p className="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-2 px-1">
+                    Módulos del Sistema
+                  </p>
+                )}
+                <div className="space-y-1.5 w-full">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModule('ventas');
+                      onAddLog('info', '📂 [MENÚ PRINCIPAL]: Cambio a Módulo de Ventas y Mostrador.');
+                    }}
+                    title="1. Ventas & Mostrador"
+                    className={`w-full p-3 rounded-xl text-xs font-bold transition-all flex items-center border cursor-pointer relative ${
+                      isSidebarCollapsed ? 'justify-center' : 'justify-between'
+                    } ${
+                      activeModule === 'ventas'
+                        ? 'bg-blue-600 border-blue-500 text-white shadow-md'
+                        : 'bg-slate-900/80 border-slate-800/80 text-slate-300 hover:text-white hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="flex items-center space-x-2.5 truncate">
+                      <ShoppingCart className="w-4 h-4 text-blue-400 shrink-0" />
+                      {!isSidebarCollapsed && <span className="truncate">1. Ventas & Mostrador</span>}
+                    </span>
+                    {cart.length > 0 && (
+                      isSidebarCollapsed ? (
+                        <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-emerald-400 rounded-full ring-2 ring-slate-950 animate-pulse" />
+                      ) : (
+                        <span className="bg-emerald-400 text-slate-950 font-mono text-[10px] px-2 py-0.5 rounded-full font-black ml-1 shrink-0">
+                          {calculateTotalPiezas()} pzas
+                        </span>
+                      )
+                    )}
+                  </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setActiveModule('reportes');
-                onAddLog('info', '📂 [MENÚ PRINCIPAL]: Cambio a Módulo de Reportes y Estadísticas.');
-              }}
-              className={`p-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-between border cursor-pointer ${
-                activeModule === 'reportes'
-                  ? 'bg-emerald-600 border-emerald-500 text-white shadow-md ring-2 ring-emerald-500/30'
-                  : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:text-white hover:bg-slate-800/80'
-              }`}
-            >
-              <span className="flex items-center space-x-2 truncate">
-                <BarChart3 className="w-4 h-4 text-emerald-300 shrink-0" />
-                <span className="truncate">3. Reportes & Corte</span>
-              </span>
-              <span className="bg-emerald-400/20 text-emerald-300 border border-emerald-400/30 font-mono text-[10px] px-2 py-0.5 rounded-full font-bold ml-1 shrink-0">
-                ${totalVentasMonto.toFixed(0)}
-              </span>
-            </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModule('inventario');
+                      onAddLog('info', '📂 [MENÚ PRINCIPAL]: Cambio a Módulo de Control de Inventario.');
+                    }}
+                    title="2. Catálogo e Inventario"
+                    className={`w-full p-3 rounded-xl text-xs font-bold transition-all flex items-center border cursor-pointer relative ${
+                      isSidebarCollapsed ? 'justify-center' : 'justify-between'
+                    } ${
+                      activeModule === 'inventario'
+                        ? 'bg-indigo-600 border-indigo-500 text-white shadow-md'
+                        : 'bg-slate-900/80 border-slate-800/80 text-slate-300 hover:text-white hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="flex items-center space-x-2.5 truncate">
+                      <Package className="w-4 h-4 text-indigo-400 shrink-0" />
+                      {!isSidebarCollapsed && <span className="truncate">2. Catálogo e Inventario</span>}
+                    </span>
+                    {productosStockBajoCount > 0 && (
+                      isSidebarCollapsed ? (
+                        <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 rounded-full ring-2 ring-slate-950" />
+                      ) : (
+                        <span className="bg-red-500 text-white font-mono text-[10px] px-2 py-0.5 rounded-full font-black ml-1 shrink-0">
+                          {productosStockBajoCount}!
+                        </span>
+                      )
+                    )}
+                  </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setActiveModule('sincronizacion');
-                onAddLog('info', '📂 [MENÚ PRINCIPAL]: Cambio a Módulo de Sincronización Offline.');
-              }}
-              className={`p-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-between border cursor-pointer ${
-                activeModule === 'sincronizacion'
-                  ? 'bg-amber-600 border-amber-500 text-white shadow-md ring-2 ring-amber-500/30'
-                  : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:text-white hover:bg-slate-800/80'
-              }`}
-            >
-              <span className="flex items-center space-x-2 truncate">
-                <CloudUpload className="w-4 h-4 text-amber-300 shrink-0" />
-                <span className="truncate">4. Sincronización</span>
-              </span>
-              {pendingOfflineSales.length > 0 && (
-                <span className="bg-amber-400 text-slate-950 font-mono text-[10px] px-2 py-0.5 rounded-full font-black ml-1 animate-pulse shrink-0">
-                  {pendingOfflineSales.length}
-                </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModule('reportes');
+                      onAddLog('info', '📂 [MENÚ PRINCIPAL]: Cambio a Módulo de Reportes y Estadísticas.');
+                    }}
+                    title="3. Reportes & Corte de Caja"
+                    className={`w-full p-3 rounded-xl text-xs font-bold transition-all flex items-center border cursor-pointer ${
+                      isSidebarCollapsed ? 'justify-center' : 'justify-between'
+                    } ${
+                      activeModule === 'reportes'
+                        ? 'bg-emerald-600 border-emerald-500 text-white shadow-md'
+                        : 'bg-slate-900/80 border-slate-800/80 text-slate-300 hover:text-white hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="flex items-center space-x-2.5 truncate">
+                      <BarChart3 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      {!isSidebarCollapsed && <span className="truncate">3. Reportes & Corte</span>}
+                    </span>
+                    {!isSidebarCollapsed && (
+                      <span className="bg-emerald-400/20 text-emerald-300 border border-emerald-400/30 font-mono text-[10px] px-2 py-0.5 rounded-full font-bold ml-1 shrink-0">
+                        ${totalVentasMonto.toFixed(0)}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModule('sincronizacion');
+                      onAddLog('info', '📂 [MENÚ PRINCIPAL]: Cambio a Módulo de Sincronización Offline.');
+                    }}
+                    title="4. Sincronización Nube / Local"
+                    className={`w-full p-3 rounded-xl text-xs font-bold transition-all flex items-center border cursor-pointer relative ${
+                      isSidebarCollapsed ? 'justify-center' : 'justify-between'
+                    } ${
+                      activeModule === 'sincronizacion'
+                        ? 'bg-amber-600 border-amber-500 text-white shadow-md'
+                        : 'bg-slate-900/80 border-slate-800/80 text-slate-300 hover:text-white hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="flex items-center space-x-2.5 truncate">
+                      <CloudUpload className="w-4 h-4 text-amber-400 shrink-0" />
+                      {!isSidebarCollapsed && <span className="truncate">4. Sincronización</span>}
+                    </span>
+                    {pendingOfflineSales.length > 0 && (
+                      isSidebarCollapsed ? (
+                        <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-amber-400 rounded-full ring-2 ring-slate-950 animate-pulse" />
+                      ) : (
+                        <span className="bg-amber-400 text-slate-950 font-mono text-[10px] px-2 py-0.5 rounded-full font-black ml-1 animate-pulse shrink-0">
+                          {pendingOfflineSales.length}
+                        </span>
+                      )
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {/* Sección 2: Opciones y Herramientas */}
+              <div className="w-full">
+                {!isSidebarCollapsed && (
+                  <p className="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-2 px-1">
+                    Opciones y Herramientas
+                  </p>
+                )}
+                <div className="space-y-1.5 w-full">
+                  <button
+                    type="button"
+                    onClick={handleOpenCorteModal}
+                    className={`w-full p-2.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/20 text-xs font-bold transition-all flex items-center cursor-pointer ${
+                      isSidebarCollapsed ? 'justify-center' : 'space-x-2.5'
+                    }`}
+                    title="Realizar Arqueo y Corte de Caja en Turno"
+                  >
+                    <Banknote className="w-4 h-4 text-emerald-400 shrink-0" />
+                    {!isSidebarCollapsed && <span className="truncate">Corte de Caja</span>}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onOpenSucursalModal}
+                    className={`w-full p-2.5 rounded-xl bg-blue-600/10 hover:bg-blue-600/20 text-blue-300 border border-blue-500/20 text-xs font-bold transition-all flex items-center cursor-pointer ${
+                      isSidebarCollapsed ? 'justify-center' : 'space-x-2.5'
+                    }`}
+                    title={`Cambiar Sucursal o Firmar Operador: ${activeSucursal?.nombreCorto || 'CDMX'}`}
+                  >
+                    <Building2 className="w-4 h-4 text-blue-400 shrink-0" />
+                    {!isSidebarCollapsed && <span className="truncate">Sucursal: {activeSucursal?.nombreCorto || 'CDMX'}</span>}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShortcutsModalOpen(true);
+                      onAddLog('info', '⌨️ [MENÚ PRINCIPAL]: Abriendo guía interactiva de atajos de teclado.');
+                    }}
+                    className={`w-full p-2.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/20 text-xs font-bold transition-all flex items-center cursor-pointer ${
+                      isSidebarCollapsed ? 'justify-center' : 'space-x-2.5'
+                    }`}
+                    title="Ver todos los atajos de teclado globales [Ctrl+K / F1]"
+                  >
+                    <Keyboard className="w-4 h-4 text-amber-400 shrink-0" />
+                    {!isSidebarCollapsed && <span className="truncate">Atajos (Ctrl+K)</span>}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Sección 3: Estado de Red y Conexión al final del Panel Izquierdo */}
+            <div className={`mt-6 pt-4 border-t border-slate-800/80 w-full ${isSidebarCollapsed ? 'flex flex-col items-center' : ''}`}>
+              {!isSidebarCollapsed ? (
+                <>
+                  <div className="flex items-center justify-between text-[11px] mb-2">
+                    <span className="text-slate-400 font-medium">Modo de Conexión</span>
+                    <span className={`w-2 h-2 rounded-full ${isOnline ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'}`} />
+                  </div>
+                  <div className="flex items-center space-x-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isOnline) {
+                          setIsOnline(false);
+                          onAddLog('info', '🔌 [CAMBIO DE MODO]: Conexión cambiada a OFFLINE. Transacciones almacenadas localmente en Base Local.');
+                        }
+                      }}
+                      className={`flex-1 py-1 px-2 rounded-lg text-xs font-bold transition-all flex items-center justify-center space-x-1 cursor-pointer ${
+                        !isOnline
+                          ? 'bg-emerald-600 text-white shadow-2xs'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <WifiOff className="w-3 h-3" />
+                      <span>Offline</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isOnline) {
+                          setIsOnline(true);
+                          onAddLog('info', '🌐 [CAMBIO DE MODO]: Conexión cambiada a ONLINE. Sincronización en tiempo real con la Nube.');
+                        }
+                      }}
+                      className={`flex-1 py-1 px-2 rounded-lg text-xs font-bold transition-all flex items-center justify-center space-x-1 cursor-pointer ${
+                        isOnline
+                          ? 'bg-purple-600 text-white shadow-2xs'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <Wifi className="w-3 h-3" />
+                      <span>Online</span>
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-slate-500 font-mono mt-2 text-center truncate">
+                    SQLite3 DB: {activeSucursal?.dbLocal || 'industrias_vermar.db'}
+                  </p>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsOnline(!isOnline);
+                    onAddLog(
+                      'info',
+                      isOnline
+                        ? '🔌 [CAMBIO DE MODO]: Conexión cambiada a OFFLINE.'
+                        : '🌐 [CAMBIO DE MODO]: Conexión cambiada a ONLINE.'
+                    );
+                  }}
+                  className={`p-2.5 rounded-xl border transition-all flex items-center justify-center cursor-pointer ${
+                    isOnline
+                      ? 'bg-purple-600/20 border-purple-500/40 text-purple-300 hover:bg-purple-600/30'
+                      : 'bg-emerald-600/20 border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/30'
+                  }`}
+                  title={isOnline ? 'Conectado Online (clic para cambiar a Offline)' : 'Modo Offline (clic para cambiar a Online)'}
+                >
+                  {isOnline ? <Wifi className="w-4 h-4 text-emerald-400" /> : <WifiOff className="w-4 h-4 text-amber-400" />}
+                </button>
               )}
-            </button>
-          </div>
-        </div>
+            </div>
+          </aside>
+
+          {/* RIGHT CONTENT AREA (MÓDULO ACTIVO) */}
+          <div className="flex-1 flex flex-col overflow-y-auto bg-slate-50/70 dark:bg-slate-900">
 
 
 
@@ -2286,15 +2581,15 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
                   <button
                     type="button"
                     onClick={handleOpenPaymentModal}
-                    disabled={cart.length === 0}
+                    disabled={cart.length === 0 || isProcessingPayment}
                     className={`w-full py-3 px-4 rounded-xl font-bold text-xs flex items-center justify-center space-x-2 shadow-sm transition-all ${
-                      cart.length > 0
+                      cart.length > 0 && !isProcessingPayment
                         ? 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer active:scale-98 shadow-emerald-200'
                         : 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
                     }`}
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>COBRAR Y EMITIR TICKET</span>
+                    <span>{isProcessingPayment ? 'PROCESANDO EN COLA SAP...' : 'COBRAR Y EMITIR TICKET'}</span>
                     <kbd className="px-1.5 py-0.5 bg-emerald-700 text-emerald-100 font-mono text-[10px] rounded border border-emerald-500 font-extrabold">
                       F2 / Ctrl+↵
                     </kbd>
@@ -3292,16 +3587,19 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
             </div>
           </div>
         )}
-
+          </div>
+        </div>
       </div>
 
       {/* =================================================================== */}
       {/* MODAL 0: PAYMENT METHOD POPUP (FORMA DE PAGO)                       */}
       {/* =================================================================== */}
       {paymentModalOpen && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-          <div className="bg-white border border-slate-200 w-full max-w-md rounded-2xl shadow-2xl p-5 animate-in zoom-in-95 duration-150 text-slate-900">
-            <div className="flex justify-between items-center pb-3 border-b border-slate-100 mb-4">
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-50 p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 w-full max-w-md rounded-2xl shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150 text-slate-900 max-h-[90vh] flex flex-col my-auto">
+            
+            {/* Modal Header */}
+            <div className="flex justify-between items-center px-5 pt-4 pb-3 border-b border-slate-100 shrink-0 bg-white">
               <div className="flex items-center space-x-2">
                 <div className="w-3 h-3 rounded-full bg-emerald-600"></div>
                 <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wide">
@@ -3317,190 +3615,198 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
               </button>
             </div>
 
-            {/* Total Summary Header */}
-            <div className="bg-slate-900 text-white p-4 rounded-xl mb-4 border border-slate-800 flex justify-between items-center shadow-inner">
-              <div>
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
-                  Total a Cobrar
-                </span>
-                <span className="text-xs text-slate-300 font-medium">
-                  {calculateTotalPiezas()} artículos en la nota
-                </span>
-              </div>
-              <span className="text-2xl font-mono font-black text-emerald-400">
-                ${calculateTotal().toFixed(2)} <span className="text-xs text-slate-400">MXN</span>
-              </span>
-            </div>
-
-            {/* Payment Method Options Grid */}
-            <div className="mb-4">
-              <label className="block text-xs font-semibold text-slate-700 mb-2">
-                Seleccione la forma de pago utilizada:
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                {[
-                  { id: 'Efectivo', label: 'Efectivo', icon: Banknote },
-                  { id: 'Tarjeta Débito', label: 'Tarjeta Débito', icon: CreditCard },
-                  { id: 'Tarjeta Crédito', label: 'Tarjeta Crédito', icon: CreditCard },
-                  { id: 'Transferencia', label: 'Transferencia', icon: ArrowRightLeft },
-                  { id: 'Cheque', label: 'Cheque', icon: FileCheck },
-                ].map((item) => {
-                  const isSelected = selectedPaymentMethod === item.id;
-                  const Icon = item.icon;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedPaymentMethod(item.id as any);
-                        if (item.id === 'Efectivo') {
-                          setAmountPaidInput(calculateTotal().toFixed(2));
-                        }
-                      }}
-                      className={`p-3 rounded-xl border text-left flex items-center space-x-2.5 transition-all cursor-pointer ${
-                        isSelected
-                          ? 'bg-blue-50/90 border-blue-600 ring-2 ring-blue-500/30 text-blue-900 font-bold shadow-xs'
-                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100 hover:border-slate-300'
-                      } ${item.id === 'Cheque' ? 'col-span-2' : ''}`}
-                    >
-                      <div className={`p-1.5 rounded-lg ${isSelected ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-600'}`}>
-                        <Icon className="w-4 h-4" />
-                      </div>
-                      <div className="flex-1">
-                        <span className="text-xs block font-bold">{item.label}</span>
-                      </div>
-                      {isSelected && <Check className="w-4 h-4 text-blue-600 shrink-0" />}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Cash Paid / Change Calculator if Efectivo */}
-            {selectedPaymentMethod === 'Efectivo' && (
-              <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl mb-4 space-y-3 animate-in fade-in duration-150">
+            {/* Scrollable Modal Content Body */}
+            <div className="p-5 overflow-y-auto flex-1 space-y-4">
+              {/* Total Summary Header */}
+              <div className="bg-slate-900 text-white p-4 rounded-xl border border-slate-800 flex justify-between items-center shadow-inner">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Monto Entregado por el Cliente ($ MXN):
-                  </label>
-                  <div className="relative">
-                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-bold">$</span>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min={calculateTotal()}
-                      value={amountPaidInput}
-                      onChange={(e) => setAmountPaidInput(e.target.value)}
-                      className="w-full pl-7 pr-3 py-2 bg-white border border-slate-300 rounded-lg font-mono font-bold text-base text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex justify-between items-center text-xs pt-1 border-t border-slate-200 font-mono">
-                  <span className="font-medium text-slate-600">Cambio a Entregar:</span>
-                  <span className={`font-black text-sm ${
-                    (parseFloat(amountPaidInput) || 0) < calculateTotal()
-                      ? 'text-red-600'
-                      : 'text-emerald-600'
-                  }`}>
-                    ${Math.max(0, (parseFloat(amountPaidInput) || 0) - calculateTotal()).toFixed(2)} MXN
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                    Total a Cobrar
+                  </span>
+                  <span className="text-xs text-slate-300 font-medium">
+                    {calculateTotalPiezas()} artículos en la nota
                   </span>
                 </div>
+                <span className="text-2xl font-mono font-black text-emerald-400">
+                  ${calculateTotal().toFixed(2)} <span className="text-xs text-slate-400">MXN</span>
+                </span>
+              </div>
 
-                {/* Preset Fast Bills */}
-                <div className="flex items-center space-x-1.5 pt-1">
-                  <span className="text-[10px] text-slate-400 font-medium">Billetes:</span>
-                  {[20, 50, 100, 200, 500, 1000].map((bill) => (
-                    <button
-                      key={bill}
-                      type="button"
-                      onClick={() => setAmountPaidInput(bill.toString())}
-                      className="px-2 py-0.5 bg-white border border-slate-200 hover:bg-slate-200 text-slate-700 rounded text-[10px] font-mono font-bold cursor-pointer transition-colors"
-                    >
-                      ${bill}
-                    </button>
-                  ))}
+              {/* Payment Method Options Grid */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-2">
+                  Seleccione la forma de pago utilizada:
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    { id: 'Efectivo', label: 'Efectivo', icon: Banknote },
+                    { id: 'Tarjeta Débito', label: 'Tarjeta Débito', icon: CreditCard },
+                    { id: 'Tarjeta Crédito', label: 'Tarjeta Crédito', icon: CreditCard },
+                    { id: 'Transferencia', label: 'Transferencia', icon: ArrowRightLeft },
+                    { id: 'Cheque', label: 'Cheque', icon: FileCheck },
+                  ].map((item) => {
+                    const isSelected = selectedPaymentMethod === item.id;
+                    const Icon = item.icon;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedPaymentMethod(item.id as any);
+                          if (item.id === 'Efectivo') {
+                            setAmountPaidInput(calculateTotal().toFixed(2));
+                          }
+                        }}
+                        className={`p-3 rounded-xl border text-left flex items-center space-x-2.5 transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-blue-50/90 border-blue-600 ring-2 ring-blue-500/30 text-blue-900 font-bold shadow-xs'
+                            : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100 hover:border-slate-300'
+                        } ${item.id === 'Cheque' ? 'col-span-2' : ''}`}
+                      >
+                        <div className={`p-1.5 rounded-lg ${isSelected ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-600'}`}>
+                          <Icon className="w-4 h-4" />
+                        </div>
+                        <div className="flex-1">
+                          <span className="text-xs block font-bold">{item.label}</span>
+                        </div>
+                        {isSelected && <Check className="w-4 h-4 text-blue-600 shrink-0" />}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-            )}
 
-            {/* Billpocket QR Section for Card Payments (Tarjeta Débito / Crédito) */}
-            {(selectedPaymentMethod === 'Tarjeta Débito' || selectedPaymentMethod === 'Tarjeta Crédito') && (
-              <div className="bg-slate-900 text-white p-4 rounded-xl mb-4 border border-slate-800 animate-in fade-in duration-150 flex flex-col items-center text-center">
-                <div className="flex items-center justify-between w-full mb-3 pb-2 border-b border-slate-800">
-                  <div className="flex items-center space-x-2">
-                    <div className="bg-blue-600 text-white text-[10px] font-black px-2 py-0.5 rounded uppercase tracking-wider">
-                      Billpocket
+              {/* Cash Paid / Change Calculator if Efectivo */}
+              {selectedPaymentMethod === 'Efectivo' && (
+                <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl space-y-3 animate-in fade-in duration-150">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Monto Entregado por el Cliente ($ MXN):
+                    </label>
+                    <div className="relative">
+                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-bold">$</span>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min={calculateTotal()}
+                        value={amountPaidInput}
+                        onChange={(e) => setAmountPaidInput(e.target.value)}
+                        className="w-full pl-7 pr-3 py-2 bg-white border border-slate-300 rounded-lg font-mono font-bold text-base text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
                     </div>
-                    <span className="text-xs font-bold text-slate-200">Terminal de Cobro QR</span>
                   </div>
-                  <span className="text-[10px] text-slate-400 font-mono">
-                    Ref: F-{1001 + salesHistory.length}
-                  </span>
-                </div>
 
-                {/* QR Code Container */}
-                <div className="bg-white p-3 rounded-xl shadow-md border-2 border-blue-500 mb-3 relative group">
-                  <QRCodeSVG
-                    value={`https://cobro.billpocket.com/pay?amount=${calculateTotal().toFixed(2)}&folio=F-${1001 + salesHistory.length}&merchant=IndustriasVermar&method=${encodeURIComponent(selectedPaymentMethod)}`}
-                    size={140}
-                    level="H"
-                    includeMargin={false}
-                  />
-                  {billpocketStatus === 'approved' && (
-                    <div className="absolute inset-0 bg-emerald-900/90 backdrop-blur-xs rounded-xl flex flex-col items-center justify-center p-2 text-white animate-in zoom-in duration-200">
-                      <CheckCircle2 className="w-10 h-10 text-emerald-400 mb-1 animate-bounce" />
-                      <span className="text-xs font-black text-emerald-200 uppercase">¡Cobro Aprobado!</span>
-                      <span className="text-[10px] font-mono text-emerald-300 font-bold">{billpocketAuthCode}</span>
+                  <div className="flex justify-between items-center text-xs pt-1 border-t border-slate-200 font-mono">
+                    <span className="font-medium text-slate-600">Cambio a Entregar:</span>
+                    <span className={`font-black text-sm ${
+                      (parseFloat(amountPaidInput) || 0) < calculateTotal()
+                        ? 'text-red-600'
+                        : 'text-emerald-600'
+                    }`}>
+                      ${Math.max(0, (parseFloat(amountPaidInput) || 0) - calculateTotal()).toFixed(2)} MXN
+                    </span>
+                  </div>
+
+                  {/* Preset Fast Bills */}
+                  <div className="flex items-center space-x-1.5 pt-1">
+                    <span className="text-[10px] text-slate-400 font-medium">Billetes:</span>
+                    {[20, 50, 100, 200, 500, 1000].map((bill) => (
+                      <button
+                        key={bill}
+                        type="button"
+                        onClick={() => setAmountPaidInput(bill.toString())}
+                        className="px-2 py-0.5 bg-white border border-slate-200 hover:bg-slate-200 text-slate-700 rounded text-[10px] font-mono font-bold cursor-pointer transition-colors"
+                      >
+                        ${bill}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Billpocket QR Section for Card Payments (Tarjeta Débito / Crédito) */}
+              {(selectedPaymentMethod === 'Tarjeta Débito' || selectedPaymentMethod === 'Tarjeta Crédito') && (
+                <div className="bg-slate-900 text-white p-4 rounded-xl border border-slate-800 animate-in fade-in duration-150 flex flex-col items-center text-center">
+                  <div className="flex items-center justify-between w-full mb-3 pb-2 border-b border-slate-800">
+                    <div className="flex items-center space-x-2">
+                      <div className="bg-blue-600 text-white text-[10px] font-black px-2 py-0.5 rounded uppercase tracking-wider">
+                        Billpocket
+                      </div>
+                      <span className="text-xs font-bold text-slate-200">Terminal de Cobro QR</span>
+                    </div>
+                    <span className="text-[10px] text-slate-400 font-mono">
+                      Ref: F-{1001 + salesHistory.length}
+                    </span>
+                  </div>
+
+                  {/* QR Code Container */}
+                  <div className="bg-white p-3 rounded-xl shadow-md border-2 border-blue-500 mb-3 relative group">
+                    <QRCodeSVG
+                      value={`https://cobro.billpocket.com/pay?amount=${calculateTotal().toFixed(2)}&folio=F-${1001 + salesHistory.length}&merchant=IndustriasVermar&method=${encodeURIComponent(selectedPaymentMethod)}`}
+                      size={140}
+                      level="H"
+                      includeMargin={false}
+                    />
+                    {billpocketStatus === 'approved' && (
+                      <div className="absolute inset-0 bg-emerald-900/90 backdrop-blur-xs rounded-xl flex flex-col items-center justify-center p-2 text-white animate-in zoom-in duration-200">
+                        <CheckCircle2 className="w-10 h-10 text-emerald-400 mb-1 animate-bounce" />
+                        <span className="text-xs font-black text-emerald-200 uppercase">¡Cobro Aprobado!</span>
+                        <span className="text-[10px] font-mono text-emerald-300 font-bold">{billpocketAuthCode}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <p className="text-xs text-slate-300 font-medium mb-2">
+                    Escanear código QR desde la terminal o cámara <strong className="text-blue-400">Billpocket</strong> para autorizar <strong className="text-emerald-400">${calculateTotal().toFixed(2)} MXN</strong> ({selectedPaymentMethod}).
+                  </p>
+
+                  {billpocketStatus === 'pending' ? (
+                    <button
+                      type="button"
+                      onClick={handleSimulateBillpocketScan}
+                      className="w-full py-2 px-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold text-xs rounded-lg shadow-sm transition-all flex items-center justify-center space-x-2 cursor-pointer active:scale-95"
+                    >
+                      <Smartphone className="w-4 h-4 text-blue-200" />
+                      <span>Simular Lectura Terminal Billpocket</span>
+                    </button>
+                  ) : (
+                    <div className="w-full bg-emerald-950/80 border border-emerald-500/50 p-2 rounded-lg text-emerald-300 text-xs font-mono flex items-center justify-center space-x-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                      <span>Autorización Billpocket: {billpocketAuthCode}</span>
                     </div>
                   )}
                 </div>
+              )}
+            </div>
 
-                <p className="text-xs text-slate-300 font-medium mb-2">
-                  Escanear código QR desde la terminal o cámara <strong className="text-blue-400">Billpocket</strong> para autorizar <strong className="text-emerald-400">${calculateTotal().toFixed(2)} MXN</strong> ({selectedPaymentMethod}).
-                </p>
-
-                {billpocketStatus === 'pending' ? (
-                  <button
-                    type="button"
-                    onClick={handleSimulateBillpocketScan}
-                    className="w-full py-2 px-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold text-xs rounded-lg shadow-sm transition-all flex items-center justify-center space-x-2 cursor-pointer active:scale-95"
-                  >
-                    <Smartphone className="w-4 h-4 text-blue-200" />
-                    <span>Simular Lectura Terminal Billpocket</span>
-                  </button>
-                ) : (
-                  <div className="w-full bg-emerald-950/80 border border-emerald-500/50 p-2 rounded-lg text-emerald-300 text-xs font-mono flex items-center justify-center space-x-2">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                    <span>Autorización Billpocket: {billpocketAuthCode}</span>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Modal Actions */}
-            <div className="flex justify-end space-x-2 pt-2 border-t border-slate-100">
+            {/* Modal Fixed Actions Footer */}
+            <div className="flex justify-end space-x-2 p-4 px-5 border-t border-slate-100 bg-slate-50/80 shrink-0">
               <button
                 type="button"
                 onClick={() => setPaymentModalOpen(false)}
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl cursor-pointer"
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl cursor-pointer transition-colors"
               >
                 Cancelar
               </button>
               <button
                 type="button"
                 onClick={handleConfirmPaymentAndSale}
-                disabled={selectedPaymentMethod === 'Efectivo' && (parseFloat(amountPaidInput) || 0) < calculateTotal()}
+                disabled={
+                  isProcessingPayment ||
+                  (selectedPaymentMethod === 'Efectivo' && (parseFloat(amountPaidInput) || 0) < calculateTotal())
+                }
                 className={`px-5 py-2.5 rounded-xl text-xs font-bold text-white shadow-xs cursor-pointer flex items-center space-x-1.5 transition-all ${
-                  selectedPaymentMethod === 'Efectivo' && (parseFloat(amountPaidInput) || 0) < calculateTotal()
+                  isProcessingPayment ||
+                  (selectedPaymentMethod === 'Efectivo' && (parseFloat(amountPaidInput) || 0) < calculateTotal())
                     ? 'bg-slate-300 text-slate-500 cursor-not-allowed'
                     : 'bg-emerald-600 hover:bg-emerald-700'
                 }`}
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Confirmar Pago y Emitir Ticket</span>
+                <span>{isProcessingPayment ? 'Procesando en SAP...' : 'Confirmar Pago y Emitir Ticket'}</span>
               </button>
             </div>
+
           </div>
         </div>
       )}
@@ -4707,6 +5013,35 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
               </button>
             </div>
 
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* TOAST DE NOTIFICACIÓN ELEGANTE - FASE 3 COLA SAP (202 ACCEPTED)       */}
+      {/* =================================================================== */}
+      {paymentSuccessToast && (
+        <div className="fixed top-5 right-5 z-50 animate-in fade-in slide-in-from-top-5 duration-300">
+          <div className="bg-emerald-900/95 backdrop-blur-md text-white px-5 py-3.5 rounded-2xl shadow-2xl border-2 border-emerald-400 flex items-center space-x-3 max-w-md">
+            <div className="w-8 h-8 rounded-xl bg-emerald-500/30 flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+            </div>
+            <div>
+              <p className="font-extrabold text-sm tracking-wide text-white">
+                Venta procesada de forma segura
+              </p>
+              <p className="text-xs text-emerald-200 mt-0.5 font-medium">
+                {paymentSuccessToast}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPaymentSuccessToast(null)}
+              className="text-emerald-300 hover:text-white p-1 rounded-lg transition-colors cursor-pointer"
+              title="Cerrar notificación"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
       )}

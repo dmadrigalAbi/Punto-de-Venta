@@ -1,10 +1,10 @@
 import React from 'react';
-import { Monitor, Code2, Database, Terminal, ShieldCheck, BarChart3, Sun, Moon, Building2, UserCheck, LogOut, Users } from 'lucide-react';
+import { Monitor, Code2, Database, Terminal, ShieldCheck, BarChart3, Sun, Moon, Building2, UserCheck, LogOut, Users, Server } from 'lucide-react';
 import { SucursalVermar, UsuarioOperador } from '../data/sucursales';
 
 interface HeaderProps {
-  activeTab: 'demo' | 'dashboard' | 'code' | 'db' | 'console';
-  setActiveTab: (tab: 'demo' | 'dashboard' | 'code' | 'db' | 'console') => void;
+  activeTab: 'demo' | 'dashboard' | 'middleware' | 'code' | 'db' | 'console';
+  setActiveTab: (tab: 'demo' | 'dashboard' | 'middleware' | 'code' | 'db' | 'console') => void;
   logsCount: number;
   isDarkMode: boolean;
   onToggleDarkMode: () => void;
@@ -109,6 +109,19 @@ export const Header: React.FC<HeaderProps> = ({
                 <BarChart3 className="w-4 h-4" />
                 <span className="hidden sm:inline">Panel de Control</span>
                 <span className="sm:hidden">Panel</span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('middleware')}
+                className={`flex items-center space-x-2 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  activeTab === 'middleware'
+                    ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs ring-1 ring-slate-200/80 dark:ring-slate-700'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/50 dark:hover:bg-slate-700/50'
+                }`}
+              >
+                <Server className="w-4 h-4 text-blue-500" />
+                <span className="hidden sm:inline">Middleware SAP B1</span>
+                <span className="sm:hidden">SAP B1</span>
               </button>
 
               <button
