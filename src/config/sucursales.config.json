@@ -1,0 +1,26 @@
+[
+  {
+    "id": "CDMX-01",
+    "nombre": "Sucursal Matriz - CDMX",
+    "Activa": true,
+    "BPL_ID": 10
+  },
+  {
+    "id": "GDL-02",
+    "nombre": "Sucursal Occidente - Guadalajara",
+    "Activa": true,
+    "BPL_ID": 20
+  },
+  {
+    "id": "MTY-03",
+    "nombre": "Sucursal Norte - Monterrey",
+    "Activa": true,
+    "BPL_ID": 30
+  },
+  {
+    "id": "PUE-04",
+    "nombre": "Sucursal Oriente - Puebla",
+    "Activa": false,
+    "BPL_ID": 40
+  }
+]

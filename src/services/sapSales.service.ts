@@ -38,6 +38,18 @@ export interface SapServiceLayerInvoicePayload {
 }
 
 /**
+ * Interface que representa un artículo retornado por la consulta masiva de catálogo en SAP Service Layer
+ */
+export interface SapItem {
+  ItemCode: string;
+  ItemName: string;
+  BarCode: string;
+  Price: number;
+  TaxCode: string;
+  QuantityOnStock?: number;
+}
+
+/**
  * ============================================================================
  * FASE 3: SISTEMA DE COLAS EN MEMORIA (BULLMQ + REDIS SIMULADO) & IDEMPOTENCIA
  * ============================================================================
@@ -216,6 +228,43 @@ export class SapSalesService {
    */
   public getIdempotencyRecord(transactionId: string): IdempotencyRecord | undefined {
     return idempotencyMap.get(transactionId.trim());
+  }
+
+  /**
+   * Realiza la consulta masiva de catálogo e inventario de artículos en SAP B1 (GET /b1s/v1/Items).
+   * Se comunica con el Service Layer (o el Mock Server local) para descargar la información maestra.
+   */
+  public async obtenerCatalogoArticulosSAP(): Promise<SapItem[]> {
+    try {
+      const baseUrl = process.env.SAP_SERVER_URL || 'http://localhost:3000/b1s/v1';
+      const endpoint = `${baseUrl.replace(/\/$/, '')}/Items`;
+      const sessionId = await this.authService.login();
+
+      console.log(`[SapSalesService] Solicitando catálogo masivo a SAP: GET ${endpoint}`);
+
+      const response = await fetch(endpoint, {
+        method: 'GET',
+        headers: {
+          'Accept': 'application/json',
+          'Cookie': `B1SESSION=${sessionId}`,
+        },
+      });
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        console.warn(`[SapSalesService] Respuesta HTTP ${response.status} al consultar Items en SAP: ${errText}`);
+        const { MOCK_ITEMS_SAP } = await import('../mocks/sapMock.router');
+        return MOCK_ITEMS_SAP;
+      }
+
+      const data = await response.json();
+      const itemsList: SapItem[] = Array.isArray(data) ? data : data?.value || [];
+      return itemsList;
+    } catch (error) {
+      console.error('[SapSalesService] Excepción al consultar catálogo en SAP. Retornando catálogo de respaldo:', error);
+      const { MOCK_ITEMS_SAP } = await import('../mocks/sapMock.router');
+      return MOCK_ITEMS_SAP;
+    }
   }
 
   /**

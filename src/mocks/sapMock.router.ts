@@ -172,7 +172,70 @@ sapMockRouter.post('/b1s/v1/Logout', handleLogout);
 
 /**
  * ============================================================================
- * 4. ENDPOINT DE DIAGNÓSTICO: GET /b1s/v1/health
+ * 4. ENDPOINT DE CONSULTA DE CATÁLOGO / INVENTARIO: GET /b1s/v1/Items
+ * ============================================================================
+ * Retorna la lista masiva de productos e inventarios disponibles en SAP B1.
+ */
+export const MOCK_ITEMS_SAP = [
+  {
+    ItemCode: 'ART-001',
+    ItemName: 'Pintura Vinílica Vermar Blanco Mate 19L',
+    BarCode: '7501234567890',
+    Price: 1250.00,
+    TaxCode: 'IVA_16',
+    QuantityOnStock: 150,
+  },
+  {
+    ItemCode: 'ART-002',
+    ItemName: 'Esmalte Secado Rápido Negro Satinado 4L',
+    BarCode: '7501234567891',
+    Price: 480.50,
+    TaxCode: 'IVA_16',
+    QuantityOnStock: 85,
+  },
+  {
+    ItemCode: 'ART-003',
+    ItemName: 'Impermeabilizante Fibratado 5 Años 19L',
+    BarCode: '7501234567892',
+    Price: 1890.00,
+    TaxCode: 'IVA_16',
+    QuantityOnStock: 60,
+  },
+  {
+    ItemCode: 'ART-004',
+    ItemName: 'Brocha Cerda Natural 4 Pulgadas',
+    BarCode: '7501234567893',
+    Price: 75.00,
+    TaxCode: 'IVA_16',
+    QuantityOnStock: 300,
+  },
+  {
+    ItemCode: 'ART-005',
+    ItemName: 'Rodillo Uso Rudo 9 Pulgadas con Maneral',
+    BarCode: '7501234567894',
+    Price: 115.00,
+    TaxCode: 'IVA_16',
+    QuantityOnStock: 220,
+  },
+];
+
+const handleGetItems = (req: Request, res: Response): void => {
+  const sessionId = extractSessionId(req);
+  console.log(
+    `[SAP Mock Server] Consulta de catálogo GET /Items recibida (SessionId: ${sessionId || 'anonimo'}). Retornando ${MOCK_ITEMS_SAP.length} productos.`
+  );
+  res.status(200).json({
+    'odata.metadata': 'http://localhost:3000/b1s/v1/$metadata#Items',
+    value: MOCK_ITEMS_SAP,
+  });
+};
+
+sapMockRouter.get('/Items', handleGetItems);
+sapMockRouter.get('/b1s/v1/Items', handleGetItems);
+
+/**
+ * ============================================================================
+ * 5. ENDPOINT DE DIAGNÓSTICO: GET /b1s/v1/health
  * ============================================================================
  */
 const handleHealth = (_req: Request, res: Response): void => {

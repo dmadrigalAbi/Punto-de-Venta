@@ -36,7 +36,26 @@ export interface VentaOfflineRecord {
   creado_en: string;
 }
 
+/**
+ * Representación tipada de una fila en la tabla 'productos_local' de SQLite local.
+ */
+export interface ProductoLocalRecord {
+  /** ItemCode de SAP */
+  id: string;
+  /** Nombre comercial del producto / ItemName */
+  nombre: string;
+  /** Código de barras / BarCode */
+  codigo_barras: string;
+  /** Precio de venta / Price */
+  precio: number;
+  /** Código de impuesto / TaxCode */
+  impuesto: string;
+  /** Timestamp de la última sincronización */
+  ultima_actualizacion: string;
+}
+
 const STORAGE_KEY = 'industrias_vermar_sqlite_ventas_offline';
+const PRODUCTOS_STORAGE_KEY = 'industrias_vermar_sqlite_productos_local';
 
 /**
  * Clase Gestora de la Base de Datos Local SQLite para el POS de la Sucursal.
@@ -77,13 +96,159 @@ export class SqliteDbService {
     if (typeof window === 'undefined') return;
 
     try {
-      const existing = localStorage.getItem(STORAGE_KEY);
-      if (!existing) {
+      const existingVentas = localStorage.getItem(STORAGE_KEY);
+      if (!existingVentas) {
         localStorage.setItem(STORAGE_KEY, JSON.stringify([]));
         console.log("📂 [SQLite Local DB]: Tabla 'ventas_offline' inicializada con éxito.");
       }
+
+      const existingProductos = localStorage.getItem(PRODUCTOS_STORAGE_KEY);
+      if (!existingProductos) {
+        localStorage.setItem(PRODUCTOS_STORAGE_KEY, JSON.stringify([]));
+        console.log("📂 [SQLite Local DB]: Tabla 'productos_local' inicializada con éxito.");
+      }
     } catch (e) {
-      console.error("❌ [Error SQLite Inicialización Tabla 'ventas_offline']:", e);
+      console.error("❌ [Error SQLite Inicialización Tablas]:", e);
+    }
+  }
+
+  /**
+   * Obtiene todos los productos guardados localmente en la tabla 'productos_local'.
+   * SELECT * FROM productos_local ORDER BY nombre ASC
+   */
+  public obtenerProductosLocales(): ProductoLocalRecord[] {
+    if (typeof window === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem(PRODUCTOS_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch (e) {
+      console.error("❌ [Error al leer tabla 'productos_local']:", e);
+      return [];
+    }
+  }
+
+  /**
+   * Reemplazo masivo (Transacción / Bulk Insert) en la tabla 'productos_local'.
+   * Limpia la tabla actual e inserta los nuevos registros recibidos de SAP.
+   * DELETE FROM productos_local; INSERT INTO productos_local VALUES (...);
+   */
+  public guardarProductosLocalesBulk(productos: ProductoLocalRecord[]): void {
+    if (typeof window === 'undefined') return;
+    try {
+      localStorage.setItem(PRODUCTOS_STORAGE_KEY, JSON.stringify(productos));
+      console.log(
+        `💾 [SQLite Transacción Masiva]: Tabla 'productos_local' actualizada con ${productos.length} registros.`
+      );
+    } catch (e) {
+      console.error("❌ [Error Bulk Insert en tabla 'productos_local']:", e);
+    }
+  }
+
+  /**
+   * Función asíncrona 'sincronizarCatalogoLocal()':
+   * - Realiza un fetch 'GET http://localhost:3000/api/catalogo/sincronizar' adjuntando la 'x-api-key'.
+   * - Al recibir los productos del Middleware, limpia la tabla 'productos_local' e inserta
+   *   los nuevos registros mediante una transacción masiva (Bulk Insert) en SQLite.
+   */
+  public async sincronizarCatalogoLocal(): Promise<{
+    success: boolean;
+    count: number;
+    mensaje: string;
+    timestamp: string;
+    rawItems?: any[];
+    productos?: ProductoLocalRecord[];
+  }> {
+    this.inicializarBaseDatos();
+
+    const primaryEndpoint = 'http://localhost:3000/api/catalogo/sincronizar';
+    const fallbackEndpoint = '/api/catalogo/sincronizar';
+    const apiKey = 'vermar-pos-secret-key-2026';
+
+    let response: Response | null = null;
+    let endpointUsed = primaryEndpoint;
+
+    try {
+      console.log(`📦 [SQLite Catalogo Sync]: Solicitando catálogo masivo a ${primaryEndpoint}...`);
+      response = await fetch(primaryEndpoint, {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'Authorization': `Bearer ${apiKey}`,
+        },
+      });
+    } catch (err) {
+      console.warn(`[SQLite Catalogo Sync]: Falló endpoint primario ${primaryEndpoint}. Probando fallback ${fallbackEndpoint}...`);
+      try {
+        endpointUsed = fallbackEndpoint;
+        response = await fetch(fallbackEndpoint, {
+          method: 'GET',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': apiKey,
+            'Authorization': `Bearer ${apiKey}`,
+          },
+        });
+      } catch (fbErr) {
+        console.error('❌ [SQLite Catalogo Sync Error]: Red no disponible en ambos endpoints:', fbErr);
+      }
+    }
+
+    try {
+      if (!response || !response.ok) {
+        throw new Error(
+          response
+            ? `Respuesta del Middleware HTTP status ${response.status}`
+            : 'No fue posible conectar con el servidor/Middleware.'
+        );
+      }
+
+      const text = await response.text();
+      if (!text || text.trim().startsWith('<')) {
+        throw new Error('El Middleware retornó una respuesta HTML en lugar de JSON. Asegúrate de que el servidor Express esté activo.');
+      }
+
+      const data = JSON.parse(text);
+      const rawItems = data?.productos || data?.value || [];
+
+      if (!Array.isArray(rawItems)) {
+        throw new Error('El formato retornado por el Middleware no contiene una lista válida de productos.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const productosAInsertar: ProductoLocalRecord[] = rawItems.map((item: any) => ({
+        id: String(item.ItemCode || item.codigo || item.id || 'ART-UNK'),
+        nombre: String(item.ItemName || item.nombre || 'Producto Sin Nombre'),
+        codigo_barras: String(item.BarCode || item.codigo_barras || item.ItemCode || ''),
+        precio: Number(item.Price ?? item.precio ?? 0),
+        impuesto: String(item.TaxCode || item.impuesto || 'IVA_16'),
+        ultima_actualizacion: nowIso,
+      }));
+
+      // Transacción Masiva (Bulk Insert): Limpia la tabla local e inserta los registros
+      this.guardarProductosLocalesBulk(productosAInsertar);
+
+      console.info(
+        `✅ [SQLite Catalogo Sync OK]: ${productosAInsertar.length} productos insertados en la tabla 'productos_local' (${endpointUsed}).`
+      );
+
+      return {
+        success: true,
+        count: productosAInsertar.length,
+        mensaje: `Catálogo sincronizado exitosamente (${productosAInsertar.length} artículos guardados en 'productos_local').`,
+        timestamp: nowIso,
+        rawItems,
+        productos: productosAInsertar,
+      };
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      console.error('❌ [Error al sincronizar catálogo local en SQLite]:', errMsg);
+      return {
+        success: false,
+        count: 0,
+        mensaje: `Error en sincronización de catálogo: ${errMsg}`,
+        timestamp: new Date().toISOString(),
+      };
     }
   }
 
@@ -359,6 +524,18 @@ export function obtenerTodasVentasOffline(): VentaOfflineRecord[] {
 
 export function inicializarBaseDatos(): void {
   sqliteDbService.inicializarBaseDatos();
+}
+
+export function sincronizarCatalogoLocal() {
+  return sqliteDbService.sincronizarCatalogoLocal();
+}
+
+export function obtenerProductosLocales(): ProductoLocalRecord[] {
+  return sqliteDbService.obtenerProductosLocales();
+}
+
+export function guardarProductosLocalesBulk(productos: ProductoLocalRecord[]): void {
+  sqliteDbService.guardarProductosLocalesBulk(productos);
 }
 
 // Inicialización automática del sincronizador al importar en cliente

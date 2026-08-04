@@ -3,7 +3,12 @@ import { QRCodeSVG } from 'qrcode.react';
 import jsPDF from 'jspdf';
 import { Producto, CartItem } from '../types';
 import { IVentaPOS } from '../interfaces/venta.interface';
-import { guardarVentaOffline } from '../services/sqliteDb.service';
+import {
+  guardarVentaOffline,
+  sincronizarCatalogoLocal,
+  sqliteDbService,
+  obtenerProductosLocales,
+} from '../services/sqliteDb.service';
 import { SucursalVermar, UsuarioOperador } from '../data/sucursales';
 import {
   Search,
@@ -59,7 +64,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  Download
 } from 'lucide-react';
 
 export interface VentaRecord {
@@ -215,6 +221,188 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
   const [newPrecio, setNewPrecio] = useState<string>('');
   const [newStock, setNewStock] = useState<string>('');
   const [newStockMin, setNewStockMin] = useState<string>('5');
+
+  // ---------------------------------------------------------------------------
+  // PWA INSTALLATION PROMPT STATE & LISTENERS
+  // ---------------------------------------------------------------------------
+  const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
+
+  useEffect(() => {
+    const handleBeforeInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      setDeferredPrompt(e);
+      onAddLog('info', '📲 [PWA]: Evento beforeinstallprompt detectado. Aplicación lista para instalar en Escritorio.');
+    };
+
+    const handleAppInstalled = () => {
+      setDeferredPrompt(null);
+      onAddLog('info', '📲 [PWA]: La aplicación PWA ya se encuentra instalada en el sistema.');
+    };
+
+    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+    window.addEventListener('appinstalled', handleAppInstalled);
+
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+      window.removeEventListener('appinstalled', handleAppInstalled);
+    };
+  }, [onAddLog]);
+
+  const handleInstallPwa = async () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    const choiceResult = await deferredPrompt.userChoice;
+    if (choiceResult?.outcome === 'accepted') {
+      onAddLog('info', '📲 [PWA]: Instalación en escritorio aceptada por el cajero.');
+    } else {
+      onAddLog('info', '📲 [PWA]: Instalación en escritorio descartada.');
+    }
+    setDeferredPrompt(null);
+  };
+
+  // ---------------------------------------------------------------------------
+  // CATALOG SYNC & TOAST NOTIFICATION STATES
+  // ---------------------------------------------------------------------------
+  const [isSyncingCatalog, setIsSyncingCatalog] = useState<boolean>(false);
+  const [catalogSyncToast, setCatalogSyncToast] = useState<{
+    message: string;
+    type: 'success' | 'warning';
+  } | null>(null);
+  const hasAutoSyncedRef = useRef<boolean>(false);
+
+  /**
+   * Actualiza el estado 'productos' de React a partir de los registros locales en SQLite 'productos_local'
+   */
+  const actualizarProductosDesdeLocal = React.useCallback(
+    (locales: ReturnType<typeof sqliteDbService.obtenerProductosLocales>, rawItems?: any[]) => {
+      if (!setProductos || locales.length === 0) return;
+      const actualizados: Producto[] = locales.map((rec, index) => {
+        const raw = rawItems?.[index] || {};
+        return {
+          codigo: rec.id,
+          nombre: rec.nombre,
+          categoria: raw.categoria || raw.ItmsGrpName || 'Parches',
+          precio: rec.precio,
+          stock: raw.stock !== undefined ? Number(raw.stock) : 50,
+          stock_minimo: raw.stock_minimo !== undefined ? Number(raw.stock_minimo) : 5,
+        };
+      });
+      setProductos(actualizados);
+    },
+    [setProductos]
+  );
+
+  /**
+   * 1. Al Iniciar el Día (Carga Automática):
+   * Se ejecuta automáticamente la función 'sincronizarCatalogoLocal()' al arrancar la aplicación en el navegador.
+   */
+  useEffect(() => {
+    if (hasAutoSyncedRef.current) return;
+    hasAutoSyncedRef.current = true;
+
+    const autoSyncAlIniciarDia = async () => {
+      onAddLog('info', '🌅 [INICIO DEL DÍA]: Ejecutando sincronización automática de catálogo con el Middleware...');
+      try {
+        const res = await sincronizarCatalogoLocal();
+
+        if (res.success) {
+          onAddLog(
+            'sql',
+            `💾 [SQLite Bulk Insert]: ${res.count} productos almacenados en 'productos_local' al iniciar el día.`
+          );
+          onAddLog('info', '✅ [INICIO DEL DÍA]: Catálogo actualizado automáticamente desde el Middleware.');
+
+          const locales = sqliteDbService.obtenerProductosLocales();
+          actualizarProductosDesdeLocal(locales, res.rawItems);
+
+          setCatalogSyncToast({
+            message: 'Catálogo actualizado automáticamente desde el Middleware',
+            type: 'success',
+          });
+        } else {
+          onAddLog('error', '🌐 [INICIO DEL DÍA]: Middleware no disponible. Modo Offline activo.');
+          const locales = sqliteDbService.obtenerProductosLocales();
+          actualizarProductosDesdeLocal(locales);
+
+          setCatalogSyncToast({
+            message: 'Iniciando en Modo Offline. Usando inventario local',
+            type: 'warning',
+          });
+        }
+      } catch (err) {
+        // En caso de que el Middleware no responda por falta de conexión
+        onAddLog('error', '⚠️ [INICIO DEL DÍA]: Error de red al intentar sincronizar. Cargando inventario guardado.');
+        const locales = sqliteDbService.obtenerProductosLocales();
+        actualizarProductosDesdeLocal(locales);
+
+        setCatalogSyncToast({
+          message: 'Iniciando en Modo Offline. Usando inventario local',
+          type: 'warning',
+        });
+      } finally {
+        setTimeout(() => {
+          setCatalogSyncToast(null);
+        }, 6000);
+      }
+    };
+
+    autoSyncAlIniciarDia();
+  }, [onAddLog, actualizarProductosDesdeLocal]);
+
+  /**
+   * 2. Descarga Manual mediante Botón "Sincronizar Inventario"
+   */
+  const handleManualCatalogSync = async () => {
+    if (isSyncingCatalog) return;
+    setIsSyncingCatalog(true);
+    setCatalogSyncToast(null);
+
+    onAddLog('info', '🔄 [DESCARGA MANUAL SAP]: Ejecutando sincronizarCatalogoLocal()...');
+
+    try {
+      const res = await sincronizarCatalogoLocal();
+
+      if (res.success) {
+        onAddLog(
+          'sql',
+          `💾 [SQLite Bulk Insert]: ${res.count} productos almacenados en 'productos_local' desde SAP B1.`
+        );
+        onAddLog('info', '✅ ¡Inventario y Precios actualizados desde SAP con éxito!');
+
+        const locales = sqliteDbService.obtenerProductosLocales();
+        actualizarProductosDesdeLocal(locales, res.rawItems);
+
+        setCatalogSyncToast({
+          message: '¡Inventario y Precios actualizados desde SAP con éxito!',
+          type: 'success',
+        });
+      } else {
+        onAddLog(
+          'error',
+          `⚠️ Modo Offline activo. Usando inventario local precargado (${res.mensaje})`
+        );
+
+        const locales = sqliteDbService.obtenerProductosLocales();
+        actualizarProductosDesdeLocal(locales);
+
+        setCatalogSyncToast({
+          message: 'Modo Offline activo. Usando inventario local precargado',
+          type: 'warning',
+        });
+      }
+    } catch (err) {
+      console.error('Error al sincronizar catálogo:', err);
+      setCatalogSyncToast({
+        message: 'Modo Offline activo. Usando inventario local precargado',
+        type: 'warning',
+      });
+    } finally {
+      setIsSyncingCatalog(false);
+      setTimeout(() => {
+        setCatalogSyncToast(null);
+      }, 6000);
+    }
+  };
 
   // ---------------------------------------------------------------------------
   // SINCRONIZACIÓN MODULE STATES
@@ -1745,6 +1933,33 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
           </div>
 
           <div className="flex items-center space-x-3">
+            {deferredPrompt && (
+              <button
+                type="button"
+                onClick={handleInstallPwa}
+                className="px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center space-x-1.5 bg-blue-600 hover:bg-blue-500 text-white shadow-sm cursor-pointer border border-blue-400/40 active:scale-95"
+                title="Instalar Vermar POS como aplicación nativa de escritorio"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Instalar en Escritorio</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleManualCatalogSync}
+              disabled={isSyncingCatalog}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center space-x-1.5 shadow-sm cursor-pointer ${
+                isSyncingCatalog
+                  ? 'bg-amber-500 text-slate-950 opacity-90 cursor-not-allowed ring-2 ring-amber-300'
+                  : 'bg-emerald-600 hover:bg-emerald-500 text-white active:scale-95 ring-1 ring-emerald-400/50'
+              }`}
+              title="Sincronizar inventario y precios desde SAP Business One"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCatalog ? 'animate-spin' : ''}`} />
+              <span>{isSyncingCatalog ? 'SINCRO EN PROCESO...' : 'Sincronizar Inventario'}</span>
+            </button>
+
             <div className="text-right hidden sm:block">
               <p className="text-[11px] text-slate-300 font-medium flex items-center justify-end space-x-1">
                 <span className={`w-2 h-2 rounded-full ${isOnline ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'}`} />
@@ -2059,14 +2274,30 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
             
             {/* COLUMNA IZQUIERDA: CATÁLOGO Y BÚSQUEDA PREDICTIVA (7 cols) */}
             <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-4 flex flex-col shadow-xs">
-              <div className="text-xs font-bold uppercase tracking-wider text-slate-800 mb-3 border-b border-slate-100 pb-2 flex justify-between items-center">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-800 mb-3 border-b border-slate-100 pb-2 flex justify-between items-center flex-wrap gap-2">
                 <span className="flex items-center text-blue-700">
                   <Store className="w-4 h-4 mr-1.5 text-blue-600" />
                   Catálogo de Productos de Mostrador
                 </span>
-                <span className="text-[11px] text-slate-500 font-normal">
-                  Doble clic en fila para capturar cantidad
-                </span>
+                <div className="flex items-center space-x-2">
+                  <button
+                    type="button"
+                    onClick={handleManualCatalogSync}
+                    disabled={isSyncingCatalog}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center space-x-1.5 shadow-2xs cursor-pointer ${
+                      isSyncingCatalog
+                        ? 'bg-amber-500 text-slate-950 opacity-90 cursor-not-allowed ring-2 ring-amber-300'
+                        : 'bg-emerald-600 hover:bg-emerald-700 text-white active:scale-95'
+                    }`}
+                    title="Sincronizar inventario y precios desde SAP Business One"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCatalog ? 'animate-spin' : ''}`} />
+                    <span>{isSyncingCatalog ? 'SINCRO EN PROCESO...' : 'Sincronizar Inventario'}</span>
+                  </button>
+                  <span className="text-[11px] text-slate-500 font-normal hidden sm:inline">
+                    Doble clic en fila para capturar cantidad
+                  </span>
+                </div>
               </div>
 
               {/* Acceso Rápido & Filtros por Categoría */}
@@ -5038,6 +5269,49 @@ export const TkinterPosView: React.FC<TkinterPosViewProps> = ({
               type="button"
               onClick={() => setPaymentSuccessToast(null)}
               className="text-emerald-300 hover:text-white p-1 rounded-lg transition-colors cursor-pointer"
+              title="Cerrar notificación"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* NOTIFICACIÓN TOAST FLOTANTE PARA SINCRONIZACIÓN DE INVENTARIO */}
+      {catalogSyncToast && (
+        <div className="fixed bottom-5 right-5 z-50 animate-in fade-in slide-in-from-bottom-5 duration-300">
+          <div
+            className={`px-5 py-3.5 rounded-2xl shadow-2xl flex items-center space-x-3.5 border text-sm font-extrabold max-w-md ${
+              catalogSyncToast.type === 'success'
+                ? 'bg-emerald-600 dark:bg-emerald-700 text-white border-emerald-400 ring-4 ring-emerald-500/20'
+                : 'bg-amber-400 text-slate-950 border-amber-300 ring-4 ring-amber-400/20'
+            }`}
+          >
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                catalogSyncToast.type === 'success'
+                  ? 'bg-emerald-800/60 text-white'
+                  : 'bg-amber-500 text-slate-950'
+              }`}
+            >
+              {catalogSyncToast.type === 'success' ? (
+                <CheckCircle2 className="w-5 h-5 text-white" />
+              ) : (
+                <AlertTriangle className="w-5 h-5 text-slate-950" />
+              )}
+            </div>
+            <div>
+              <p className="text-[10px] uppercase tracking-wider font-extrabold opacity-80">
+                {catalogSyncToast.type === 'success' ? 'Sincronización SAP' : 'Sincronización Offline'}
+              </p>
+              <p className="text-xs sm:text-sm font-black leading-tight mt-0.5">
+                {catalogSyncToast.message}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCatalogSyncToast(null)}
+              className="ml-auto p-1.5 hover:bg-black/10 rounded-lg text-current cursor-pointer transition-colors"
               title="Cerrar notificación"
             >
               <X className="w-4 h-4" />

@@ -20,8 +20,11 @@
  */
 
 import express, { Application, Request, Response } from 'express';
+import cron from 'node-cron';
+import fs from 'fs';
+import path from 'path';
 import { sapMockRouter } from './mocks/sapMock.router';
-import { SapSalesService } from './services/sapSales.service';
+import { SapSalesService, SapItem } from './services/sapSales.service';
 import { validateVentaPayload, TicketVenta } from './interfaces/venta.interface';
 import { authMiddleware, generarTokenPrueba } from './middlewares/auth.middleware';
 
@@ -29,6 +32,148 @@ export const app: Application = express();
 
 // Middlewares estándar
 app.use(express.json());
+
+/**
+ * ============================================================================
+ * ESTRUCTURAS DE DATOS Y CACHÉ EN MEMORIA PARA SINCRONIZACIÓN NOCTURNA
+ * ============================================================================
+ */
+export interface RegistroBitacoraSincronizacion {
+  id: string;
+  sucursalId: string;
+  timestamp: string;
+  status: 'exitoso' | 'fallido';
+  mensaje: string;
+  totalProductos?: number;
+}
+
+export interface SucursalConfig {
+  id: string;
+  nombre: string;
+  Activa: boolean;
+  BPL_ID?: number;
+  [key: string]: unknown;
+}
+
+/**
+ * Caché interna en memoria dividida por el ID de la sucursal
+ */
+export const cacheCatalogoPorSucursal = new Map<string, SapItem[]>();
+
+/**
+ * Bitácora de sincronización nocturna indicando resultados exitosos o fallidos
+ */
+export const bitacoraSincronizacion: RegistroBitacoraSincronizacion[] = [];
+
+/**
+ * Proceso de sincronización nocturna (cron: 0 3 * * *)
+ * 1. Lee src/config/sucursales.config.json
+ * 2. Por cada sucursal activa (Activa === true), llama a obtenerCatalogoArticulosSAP()
+ * 3. Guarda los productos descargados en cacheCatalogoPorSucursal por sucursalId
+ * 4. Registra el resultado en bitacoraSincronizacion
+ */
+export async function ejecutarSincronizacionNocturna(): Promise<{
+  procesadas: number;
+  exitosas: number;
+  fallidas: number;
+  detalles: RegistroBitacoraSincronizacion[];
+}> {
+  console.log('⏰ [node-cron 0 3 * * *] Iniciando sincronización nocturna de catálogo desde SAP B1...');
+  
+  const configPath = path.join(process.cwd(), 'src', 'config', 'sucursales.config.json');
+  let sucursales: SucursalConfig[] = [];
+  const resultadosCron: RegistroBitacoraSincronizacion[] = [];
+
+  try {
+    if (fs.existsSync(configPath)) {
+      const rawData = fs.readFileSync(configPath, 'utf-8');
+      sucursales = JSON.parse(rawData);
+    } else {
+      console.warn(`[Cron Sincronización] El archivo '${configPath}' no existe. Creando registros con sucursales activas por defecto.`);
+      sucursales = [
+        { id: 'CDMX-01', nombre: 'Sucursal Matriz - CDMX', Activa: true },
+        { id: 'GDL-02', nombre: 'Sucursal Occidente - GDL', Activa: true },
+        { id: 'MTY-03', nombre: 'Sucursal Norte - MTY', Activa: true },
+        { id: 'PUE-04', nombre: 'Sucursal Oriente - PUE', Activa: false },
+      ];
+    }
+  } catch (error) {
+    const errText = error instanceof Error ? error.message : String(error);
+    console.error(`❌ [Cron Sincronización] Error al leer sucursales.config.json: ${errText}`);
+    const registroError: RegistroBitacoraSincronizacion = {
+      id: `sync-err-${Date.now()}`,
+      sucursalId: 'GLOBAL',
+      timestamp: new Date().toISOString(),
+      status: 'fallido',
+      mensaje: `Error al leer la configuración de sucursales: ${errText}`,
+    };
+    bitacoraSincronizacion.push(registroError);
+    return { procesadas: 0, exitosas: 0, fallidas: 1, detalles: [registroError] };
+  }
+
+  const sucursalesActivas = sucursales.filter((s) => s.Activa === true);
+  console.log(`[Cron Sincronización] Procesando ${sucursalesActivas.length} sucursales activas (de ${sucursales.length} totales).`);
+
+  const sapService = SapSalesService.getInstance();
+  let exitosas = 0;
+  let fallidas = 0;
+
+  for (const sucursal of sucursalesActivas) {
+    const sucursalId = sucursal.id;
+    try {
+      console.log(`⏳ [Cron Sincronización] Solicitando catálogo SAP para sucursal activa '${sucursalId}' (${sucursal.nombre})...`);
+      const productos = await sapService.obtenerCatalogoArticulosSAP();
+
+      // Guardar en la caché interna en memoria dividida por ID de sucursal
+      cacheCatalogoPorSucursal.set(sucursalId, productos);
+
+      const registroExito: RegistroBitacoraSincronizacion = {
+        id: `sync-${sucursalId}-${Date.now()}`,
+        sucursalId,
+        timestamp: new Date().toISOString(),
+        status: 'exitoso',
+        mensaje: `Sincronización nocturna exitosa para la sucursal ${sucursalId}. Se almacenaron ${productos.length} artículos en caché.`,
+        totalProductos: productos.length,
+      };
+
+      bitacoraSincronizacion.push(registroExito);
+      resultadosCron.push(registroExito);
+      exitosas++;
+
+      console.log(`✅ [Cron Sincronización] Sucursal '${sucursalId}' sincronizada con éxito: ${productos.length} items en caché.`);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error(`❌ [Cron Sincronización] Error al consultar catálogo SAP para sucursal '${sucursalId}':`, errMsg);
+
+      const registroFallo: RegistroBitacoraSincronizacion = {
+        id: `sync-fail-${sucursalId}-${Date.now()}`,
+        sucursalId,
+        timestamp: new Date().toISOString(),
+        status: 'fallido',
+        mensaje: `Error en la sincronización nocturna para la sucursal ${sucursalId}: ${errMsg}`,
+      };
+
+      bitacoraSincronizacion.push(registroFallo);
+      resultadosCron.push(registroFallo);
+      fallidas++;
+    }
+  }
+
+  return {
+    procesadas: sucursalesActivas.length,
+    exitosas,
+    fallidas,
+    detalles: resultadosCron,
+  };
+}
+
+/**
+ * Configuración de la tarea programada con node-cron (0 3 * * * -> 3:00 AM diariamente)
+ */
+export const tareaSincronizacionNocturna = cron.schedule('0 3 * * *', async () => {
+  console.log('⏰ [node-cron 0 3 * * *] Disparando tarea nocturna a las 3:00 AM...');
+  await ejecutarSincronizacionNocturna();
+});
 
 /**
  * Endpoint público de autenticación para solicitar un Token JWT de prueba
@@ -237,6 +382,121 @@ app.post('/api/pos/venta', authMiddleware, handlePostVentas);
 
 /**
  * ============================================================================
+ * ENDPOINT DE SINCRONIZACIÓN MASIVA DE CATÁLOGO E INVENTARIO (SAP -> SUCURSALES)
+ * ============================================================================
+ * GET /api/catalogo/sincronizar
+ * Protegido por authMiddleware (X-API-KEY o JWT Bearer Token).
+ * Revisa primero si los productos de la sucursal están en cacheCatalogoPorSucursal
+ * para entregarlos de inmediato a las tiendas cuando los soliciten.
+ */
+app.get('/api/catalogo/sincronizar', authMiddleware, async (req: Request, res: Response) => {
+  try {
+    const rawSucursalId =
+      (req.query.sucursal_id as string) ||
+      (req.query.sucursalId as string) ||
+      (req.headers['x-sucursal-id'] as string) ||
+      ((req as unknown as { user?: { sucursal_id?: string | number } }).user?.sucursal_id?.toString());
+
+    const sucursalId = rawSucursalId ? String(rawSucursalId).trim() : undefined;
+
+    // 1. Si se solicita con sucursalId y existe en caché, entregar de inmediato
+    if (sucursalId && cacheCatalogoPorSucursal.has(sucursalId)) {
+      const productosCache = cacheCatalogoPorSucursal.get(sucursalId)!;
+      console.log(
+        `⚡ [GET /api/catalogo/sincronizar] Entregando de inmediato ${productosCache.length} artículos desde caché nocturna para sucursal '${sucursalId}'.`
+      );
+      res.status(200).json({
+        success: true,
+        status: 200,
+        sucursalId,
+        totalCount: productosCache.length,
+        origen: 'CACHE_MEMORIA_SINCRONIZACION_NOCTURNA',
+        productos: productosCache,
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    // 2. Si no especifica sucursalId pero hay catálogos cargados en la caché en memoria, entregar el primero
+    if (!sucursalId && cacheCatalogoPorSucursal.size > 0) {
+      const [primerSucursalId, productosCache] = Array.from(cacheCatalogoPorSucursal.entries())[0];
+      console.log(
+        `⚡ [GET /api/catalogo/sincronizar] Entregando desde caché en memoria de la sucursal '${primerSucursalId}' (${productosCache.length} artículos).`
+      );
+      res.status(200).json({
+        success: true,
+        status: 200,
+        sucursalId: primerSucursalId,
+        totalCount: productosCache.length,
+        origen: 'CACHE_MEMORIA_SINCRONIZACION_NOCTURNA',
+        productos: productosCache,
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    // 3. Si no se encuentra en la caché, obtener desde SAP Service Layer y guardar en la caché
+    const sapService = SapSalesService.getInstance();
+    const productos = await sapService.obtenerCatalogoArticulosSAP();
+
+    const targetSucursalId = sucursalId || 'CDMX-01';
+    cacheCatalogoPorSucursal.set(targetSucursalId, productos);
+
+    console.log(
+      `📦 [Middleware /api/catalogo/sincronizar]: Sincronización exitosa desde SAP B1. Guardados ${productos.length} artículos en caché para '${targetSucursalId}'.`
+    );
+
+    res.status(200).json({
+      success: true,
+      status: 200,
+      sucursalId: targetSucursalId,
+      totalCount: productos.length,
+      origen: 'SAP_BUSINESS_ONE_SERVICE_LAYER',
+      productos,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    console.error('❌ [Error /api/catalogo/sincronizar]:', errMsg);
+    res.status(500).json({
+      success: false,
+      status: 500,
+      message: `Error al sincronizar catálogo desde SAP: ${errMsg}`,
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
+
+/**
+ * GET /api/catalogo/bitacora
+ * Devuelve la bitácora de sincronización nocturna e historial de ejecuciones.
+ */
+app.get('/api/catalogo/bitacora', authMiddleware, (_req: Request, res: Response) => {
+  res.status(200).json({
+    success: true,
+    totalRegistros: bitacoraSincronizacion.length,
+    cacheSucursales: Array.from(cacheCatalogoPorSucursal.keys()),
+    bitacoraSincronizacion,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+/**
+ * POST /api/cron/sincronizar-nocturna
+ * Permite ejecutar o probar manualmente el proceso de sincronización a las 3:00 AM.
+ */
+app.post('/api/cron/sincronizar-nocturna', authMiddleware, async (_req: Request, res: Response) => {
+  const resultado = await ejecutarSincronizacionNocturna();
+  res.status(200).json({
+    success: true,
+    message: `Sincronización nocturna ejecutada manual/automáticamente. (${resultado.exitosas} sucursales exitosas, ${resultado.fallidas} fallidas).`,
+    resultado,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+/**
+ * ============================================================================
  * 3. ENDPOINTS DE CONTROL Y DIAGNÓSTICO DE COLA E IDEMPOTENCIA
  * ============================================================================
  */
@@ -288,8 +548,8 @@ app.get('/api/health', (_req: Request, res: Response) => {
   });
 });
 
-// Inicio de servidor si es ejecutado directamente via tsx o node
-if (process.env.NODE_ENV !== 'test' && !process.env.VITE) {
+// Inicio de servidor solo si es ejecutado directamente
+if (process.env.NODE_ENV !== 'test' && !process.env.VITE && process.argv[1] && (process.argv[1].endsWith('app.ts') || process.argv[1].endsWith('app.js'))) {
   const PORT = process.env.PORT || 3000;
   app.listen(PORT, () => {
     console.log(`========================================================`);
